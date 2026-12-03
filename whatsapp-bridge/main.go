@@ -987,7 +987,13 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 	})
 
 	// Start the server
-	serverAddr := fmt.Sprintf(":%d", port)
+	// Bind loopback by default (port-security finding 2026-11-28: :8082 had no auth on all
+	// interfaces). Set WA_BRIDGE_BIND=0.0.0.0 to expose it to the VPC again.
+	bindHost := os.Getenv("WA_BRIDGE_BIND")
+	if bindHost == "" {
+		bindHost = "127.0.0.1"
+	}
+	serverAddr := fmt.Sprintf("%s:%d", bindHost, port)
 	fmt.Printf("Starting REST API server on %s...\n", serverAddr)
 
 	// Run server in a goroutine so it doesn't block
@@ -1079,12 +1085,29 @@ func main() {
 			return
 		}
 
-		// Print QR code for pairing with phone
+		// Print QR code for pairing with phone. If WA_PAIR_PHONE is set (digits, with
+		// country code), also request a phone-number pairing code on the first QR event
+		// (whatsmeow requires that order) and write it to store/pair_code.txt, so a
+		// re-pair can be done remotely by typing 8 characters instead of scanning a
+		// QR that rotates every ~20 s (2026-11-29, device removed 11-28 19:39 UTC).
+		pairPhone := strings.TrimSpace(os.Getenv("WA_PAIR_PHONE"))
+		pairRequested := false
 		for evt := range qrChan {
 			if evt.Event == "code" {
 				fmt.Println("\nScan this QR code with your WhatsApp app:")
 				qrterminal.GenerateHalfBlock(evt.Code, qrterminal.L, os.Stdout)
+				if pairPhone != "" && !pairRequested {
+					pairRequested = true
+					pc, perr := client.PairPhone(context.Background(), pairPhone, true, whatsmeow.PairClientChrome, "Chrome (Linux)")
+					if perr != nil {
+						logger.Errorf("Pair-by-phone request failed: %v", perr)
+					} else {
+						_ = os.WriteFile("store/pair_code.txt", []byte(pc+"\n"), 0600)
+						logger.Infof("Pairing code ready in store/pair_code.txt (enter it under Linked devices > Link with phone number)")
+					}
+				}
 			} else if evt.Event == "success" {
+				_ = os.Remove("store/pair_code.txt")
 				connected <- true
 				break
 			}
